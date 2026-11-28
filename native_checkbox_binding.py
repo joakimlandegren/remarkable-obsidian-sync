@@ -17,7 +17,7 @@ def active_native_inventory(note,records):
     bound_statuses. Unmarked legacy tasks and inactive examples stay untouched.
     """
     allowed={r['marker'] for r in records};seen=[]
-    for _,line,match in task_lines(note):
+    for _,line,match in task_lines(note,markers=allowed):
         if match is None:continue
         for token in re.finditer(r'<!--\s*rm-task\s*:\s*native-[^\r\n]*?(?:-->|$)',line.rstrip('\r\n'),re.I):
             value=token.group()

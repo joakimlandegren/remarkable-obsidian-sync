@@ -95,7 +95,11 @@ the result note. Neither side automatically unticks. Descriptions are not used t
 determine state/identity. Unknown Markdown statuses (including legacy `[✓]`) and
 ambiguous/missing native geometry refuse writeback. Only newly generated active
 Markdown task prefixes normalize `[✓]` to `[x]`; code, frontmatter, prose and custom
-statuses stay untouched. For legacy `[✓]`, explicitly edit the intended status in
+statuses stay untouched. HTML comments/raw blocks and Obsidian `%%` comments
+are inactive: neither hidden prefixes nor hidden/nested marker text can authorize
+a native tick. Generated inline binding comments remain valid on active rows.
+Unsupported inline HTML or unfinished syntax conservatively refuses writeback
+without rewriting the note. For legacy `[✓]`, explicitly edit the intended status in
 the copied note to `[x]` before a fresh preview; no whole-note normalization runs.
 
 Retain `binding.json` and markers when editing/reordering descriptions. Strict
