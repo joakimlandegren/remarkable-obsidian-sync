@@ -2,24 +2,32 @@ package rm
 
 import (
 	"fmt"
-	"os"
+
+	"github.com/juruen/rmapi/internal/testfixture"
 	"testing"
 )
 
 func testUnmarshalBinary(t *testing.T, fn string, ver Version) *Rm {
-	b, err := os.ReadFile(fn)
-	if err != nil {
-		t.Errorf("can't open %s file", fn)
+	version := 3
+	if ver == V5 {
+		version = 5
 	}
+	b := testfixture.Lines(version)
 
 	rm := New()
-	err = rm.UnmarshalBinary(b)
+	err := rm.UnmarshalBinary(b)
 	if err != nil {
 		t.Error(err)
 	}
 
 	if rm.Version != ver {
 		t.Error("wrong version parsed")
+	}
+	if len(rm.Layers) != 1 || len(rm.Layers[0].Lines) != 1 || len(rm.Layers[0].Lines[0].Points) != 2 {
+		t.Fatal("synthetic stroke geometry lost")
+	}
+	if rm.Layers[0].Lines[0].Points[1].X != 90 || rm.Layers[0].Lines[0].BrushSize != 2 {
+		t.Fatal("synthetic stroke values changed")
 	}
 
 	t.Log(rm)

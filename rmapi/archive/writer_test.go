@@ -2,6 +2,7 @@ package archive
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -13,7 +14,7 @@ func TestWrite(t *testing.T) {
 	zip.Payload = []byte{'p', 'd', 'f'}
 
 	// create test file
-	file, err := os.Create("write.zip")
+	file, err := os.Create(filepath.Join(t.TempDir(), "write.zip"))
 	if err != nil {
 		t.Error(err)
 	}

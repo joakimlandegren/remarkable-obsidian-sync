@@ -1,28 +1,20 @@
 package archive
 
 import (
-	"os"
+	"bytes"
+	"github.com/juruen/rmapi/internal/testfixture"
 	"testing"
 )
 
 func TestRead(t *testing.T) {
 	zip := NewZip()
 
-	// open test file
-	file, err := os.Open("test.zip")
+	data := testfixture.Notebook(nil)
+	err := zip.Read(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	defer file.Close()
-
-	fi, err := file.Stat()
-	if err != nil {
-		t.Error(err)
-	}
-
-	// read file into note
-	err = zip.Read(file, fi.Size())
-	if err != nil {
-		t.Error(err)
+	if len(zip.Pages) != 1 || zip.Pages[0].Data == nil || zip.Pages[0].Pagedata != "Blank" {
+		t.Fatal("synthetic page did not survive archive read")
 	}
 }
