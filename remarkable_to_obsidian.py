@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -101,6 +102,203 @@ RM_WIDTH = 1404
 RM_HEIGHT = 1872
 
 
+class ProviderError(RuntimeError):
+    """A fixed diagnostic, never an upstream response or exception string."""
+
+
+def _quiet_provider_logs():
+    # SDK DEBUG logs contain request bodies; HTTP INFO logs contain URLs.
+    prefixes = ('anthropic', 'httpx', 'httpcore', 'google')
+    for name in (*prefixes, *tuple(logging.Logger.manager.loggerDict)):
+        if name.split('.')[0] in prefixes:
+            logger = logging.getLogger(name)
+            logger.disabled = True
+            logger.setLevel(logging.CRITICAL + 1)
+
+
+def _require_remote_consent():
+    if os.environ.get('RM_ALLOW_REMOTE_LLM') != '1':
+        raise ProviderError('Remote LLM denied; set RM_ALLOW_REMOTE_LLM=1 to consent')
+
+
+def _model_value(name, fallback=None):
+    value = os.environ.get(name, fallback)
+    if not isinstance(value, str) or not value or value.startswith('-') or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ProviderError('Invalid or missing model configuration')
+    return value
+
+
+def _endpoint(value, *, require_https=False):
+    """Validate without DNS, probing or normalization of an ambiguous authority."""
+    from urllib.parse import urlsplit
+    import ipaddress
+    try:
+        if not isinstance(value, str) or not value or any(ord(c) < 33 or ord(c) > 126 for c in value) or '\\' in value:
+            raise ValueError
+        url = urlsplit(value)
+        if url.scheme not in ('http', 'https') or not url.netloc or any(c in value for c in ('?', '#')):
+            raise ValueError
+        if '@' in url.netloc or '%' in url.netloc or url.username is not None:
+            raise ValueError
+        host = url.hostname
+        if not host or url.port == 0 or url.netloc.endswith(':'):
+            raise ValueError
+        local = host in ('127.0.0.1', '::1')
+        # Reject alternate loopback spellings rather than treating them as remote.
+        if not local:
+            if host.rstrip('.').lower() == 'localhost':
+                raise ValueError
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', host) or re.fullmatch(r'[0-9.xXa-fA-F]+', host):
+                    raise ValueError
+            else:
+                if address.is_loopback or address.version == 6 and address.ipv4_mapped:
+                    raise ValueError
+        if (require_https or not local) and url.scheme != 'https':
+            raise ValueError
+        return value.rstrip('/'), local
+    except (ValueError, TypeError):
+        raise ProviderError('Invalid endpoint configuration (strict URL/HTTPS required)') from None
+
+
+def resolve_provider_config():
+    backend = os.environ.get('RM_BACKEND')
+    legacy = os.environ.get('CLAUDE_CODE_USE_VERTEX')
+    if legacy not in (None, '', '0', '1'):
+        raise ProviderError('Invalid legacy provider selector')
+    if backend is None and legacy == '1':
+        backend = 'vertex'
+        log.warning('Legacy Vertex selector: migrate to RM_BACKEND=vertex')
+    if backend not in ('anthropic', 'vertex', 'hendrix', 'claude-cli', 'openai-compatible'):
+        raise ProviderError('RM_BACKEND must explicitly select a supported provider')
+    if legacy == '1' and backend != 'vertex' or legacy == '0' and backend == 'vertex':
+        raise ProviderError('Conflicting provider selectors')
+    model = _model_value('RM_MODEL')
+    config = {'backend': backend, 'model': model,
+              'task_model': _model_value('RM_TASK_MODEL', model),
+              'tag_model': _model_value('RM_TAG_MODEL', model),
+              'diagram_model': _model_value('RM_DIAGRAM_MODEL', model)}
+    # Vertex interpolates model IDs into a URL path, unlike JSON-based APIs.
+    if backend == 'vertex' and any(not re.fullmatch(r'[A-Za-z0-9._@-]+', config[key]) for key in ('model', 'task_model', 'tag_model', 'diagram_model')):
+        raise ProviderError('Invalid Vertex model identifier (URL path delimiters forbidden)')
+    if backend == 'openai-compatible':
+        endpoint, local = _endpoint(os.environ.get('RM_OPENAI_BASE_URL'))
+        config['base_url'] = endpoint
+        if not local:
+            _require_remote_consent()
+    else:
+        _require_remote_consent()
+    return config
+
+
+def _http_client():
+    import httpx
+    _quiet_provider_logs()
+    # No environment proxies or redirect forwarding, even with remote consent.
+    return httpx.Client(trust_env=False, follow_redirects=False, timeout=60.0)
+
+
+def create_client(config):
+    # Resolve again at the boundary: callers cannot bypass consent with a dict.
+    selected = resolve_provider_config()
+    if selected != config:
+        raise ProviderError('Provider configuration changed before client creation')
+    _quiet_provider_logs()
+    backend = config['backend']
+    try:
+        if backend == 'openai-compatible':
+            return OpenAICompatibleClient()
+        if backend == 'claude-cli':
+            return ClaudeCLIClient()
+        if backend == 'hendrix':
+            return HendrixClient()
+        import anthropic
+        if backend == 'vertex':
+            project = os.environ.get('ANTHROPIC_VERTEX_PROJECT_ID')
+            region = os.environ.get('CLOUD_ML_REGION', 'europe-west1')
+            if not project or not re.fullmatch(r'[a-z0-9-]+', project) or not re.fullmatch(r'[a-z0-9-]+', region):
+                raise ProviderError('Invalid Vertex project/region configuration')
+            default = 'https://aiplatform.googleapis.com/v1' if region == 'global' else f'https://{region}-aiplatform.googleapis.com/v1'
+            endpoint, _ = _endpoint(os.environ.get('ANTHROPIC_VERTEX_BASE_URL', default), require_https=True)
+            return anthropic.AnthropicVertex(project_id=project, region=region, base_url=endpoint,
+                                              http_client=_http_client(), max_retries=0, timeout=60.0)
+        endpoint, _ = _endpoint(os.environ.get('ANTHROPIC_BASE_URL', 'https://api.anthropic.com'), require_https=True)
+        return anthropic.Anthropic(base_url=endpoint, http_client=_http_client(), max_retries=0, timeout=60.0)
+    except ProviderError:
+        raise
+    except Exception:
+        raise ProviderError('Provider client initialization failed') from None
+
+
+def _text_message(text):
+    from types import SimpleNamespace
+    if not isinstance(text, str) or not text.strip():
+        raise ProviderError('Provider returned no usable text')
+    return SimpleNamespace(content=[SimpleNamespace(type='text', text=text)])
+
+
+class OpenAICompatibleClient:
+    """Only the chat-completions text/image subset used by this pipeline."""
+
+    def __init__(self):
+        config = resolve_provider_config()
+        if config['backend'] != 'openai-compatible':
+            raise ProviderError('OpenAI-compatible provider not selected')
+        self.base_url = config['base_url']
+        self._client = _http_client()
+        self.messages = self
+
+    def create(self, *, model, max_tokens, system=None, messages, **_):
+        try:
+            converted = []
+            if system:
+                text = system if isinstance(system, str) else '\n\n'.join(b['text'] for b in system if b['type'] == 'text')
+                converted.append({'role': 'system', 'content': text})
+            for message in messages:
+                role, content = message['role'], message['content']
+                if role not in ('user', 'assistant'):
+                    raise ProviderError('Unsupported message role')
+                if not isinstance(content, str):
+                    blocks = []
+                    for block in content:
+                        if block['type'] == 'text':
+                            blocks.append({'type': 'text', 'text': block['text']})
+                        elif block['type'] in ('image', 'document'):
+                            source = block['source']
+                            if source['type'] != 'base64':
+                                raise ProviderError('Unsupported attachment source')
+                            images = HendrixClient._pdf_to_images(block) if source['media_type'] == 'application/pdf' else [block]
+                            for image in images:
+                                source = image['source']
+                                if source['media_type'] not in ('image/png', 'image/jpeg', 'image/webp'):
+                                    raise ProviderError('Unsupported attachment media type')
+                                blocks.append({'type': 'image_url', 'image_url': {'url': f"data:{source['media_type']};base64,{source['data']}"}})
+                        else:
+                            raise ProviderError('Unsupported message block')
+                    content = blocks
+                converted.append({'role': role, 'content': content})
+            headers = {}
+            key = os.environ.get('RM_OPENAI_API_KEY')
+            if key:
+                headers['Authorization'] = 'Bearer ' + key
+            response = self._client.post(self.base_url + '/chat/completions',
+                                         json={'model': model, 'max_tokens': max_tokens, 'messages': converted}, headers=headers)
+            if not 200 <= response.status_code < 300:
+                raise ProviderError('Model HTTP request failed')
+            content = response.json()['choices'][0]['message']['content']
+            if isinstance(content, list):
+                if not content or any(not isinstance(b, dict) or b.get('type') != 'text' or not isinstance(b.get('text'), str) for b in content):
+                    raise ProviderError('Provider returned invalid text response')
+                content = '\n'.join(b['text'] for b in content)
+            return _text_message(content)
+        except ProviderError:
+            raise
+        except Exception:
+            raise ProviderError('Model request or response failed') from None
+
+
 class ClaudeCLIClient:
     """Drop-in replacement for the anthropic SDK client that shells out to the
     Claude Code CLI (`claude -p`), authenticating via the local subscription
@@ -116,11 +314,17 @@ class ClaudeCLIClient:
     _SCRUB_ENV = (
         "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION",
         "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_VERTEX_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+        "HENDRIX_API_KEY", "RM_OPENAI_API_KEY", "RM_OPENAI_BASE_URL",
+        "RM_HENDRIX_URL", "GOOGLE_APPLICATION_CREDENTIALS",
     )
     _EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
             "application/pdf": ".pdf"}
 
     def __init__(self, claude_bin: str | None = None, timeout: int = 900):
+        _require_remote_consent()
+        _quiet_provider_logs()
         self.claude_bin = claude_bin or os.environ.get("RM_CLAUDE_BIN") or shutil.which("claude")
         if not self.claude_bin:
             raise RuntimeError("claude CLI not found on PATH; install Claude Code or set RM_CLAUDE_BIN")
@@ -129,16 +333,17 @@ class ClaudeCLIClient:
 
     @staticmethod
     def _cli_model(model: str) -> str:
-        # SDK-style dated ids (claude-haiku-4-5-20241022) -> CLI ids (claude-haiku-4-5)
-        return re.sub(r"-20\d{6}$", "", model)
+        # Model identifiers are opaque; unsupported identifiers fail at the CLI.
+        return model
 
     def create(self, *, model: str, max_tokens: int = 4096, system=None, messages=None, **_):
-        system_text = "\n\n".join(
+        system_text = system if isinstance(system, str) else "\n\n".join(
             b["text"] for b in (system or []) if isinstance(b, dict) and b.get("type") == "text"
         )
         texts: list[str] = []
         attachments: list[tuple[bytes, str]] = []  # (data, media_type)
         for msg in messages or []:
+            texts.append("ROLE: " + msg["role"])
             content = msg.get("content", "")
             if isinstance(content, str):
                 texts.append(content)
@@ -168,27 +373,20 @@ class ClaudeCLIClient:
             prompt = "\n\n".join(p for p in parts if p)
 
             env = {k: v for k, v in os.environ.items() if k not in self._SCRUB_ENV}
-            result = subprocess.run(
-                [self.claude_bin, "-p", prompt,
-                 "--output-format", "text",
-                 "--model", self._cli_model(model),
-                 "--allowedTools", "Read",
-                 "--settings", '{"disableAllHooks": true}'],
-                capture_output=True, text=True, timeout=self.timeout, env=env, cwd=tmp,
-            )
+            try:
+                result = subprocess.run(
+                    [self.claude_bin, "-p",
+                     "--output-format", "text",
+                     "--model", self._cli_model(model),
+                     "--allowedTools", "Read",
+                     "--settings", '{"disableAllHooks": true}'],
+                    input=prompt, capture_output=True, text=True, timeout=self.timeout, env=env, cwd=tmp,
+                )
+            except (subprocess.SubprocessError, OSError):
+                raise ProviderError("claude CLI execution failed or timed out") from None
         if result.returncode != 0:
-            raise RuntimeError(f"claude CLI failed (exit {result.returncode}): {result.stderr.strip()[-500:]}")
-        out = result.stdout.strip()
-        if not out:
-            raise RuntimeError("claude CLI returned empty output")
-
-        class _Block:
-            def __init__(self, text): self.text = text
-
-        class _Message:
-            def __init__(self, text): self.content = [_Block(text)]
-
-        return _Message(out)
+            raise ProviderError(f"claude CLI failed (exit {result.returncode})")
+        return _text_message(result.stdout.strip())
 
 
 class HendrixClient:
@@ -203,12 +401,17 @@ class HendrixClient:
     DEFAULT_URL = "https://hendrix-genai.spotify.net/taskforce/glm-5-3-flash"
 
     def __init__(self):
+        _require_remote_consent()
+        _quiet_provider_logs()
         import anthropic
         api_key = os.environ.get("HENDRIX_API_KEY")
         if not api_key:
             raise RuntimeError("HENDRIX_API_KEY must be set for RM_BACKEND=hendrix")
-        self.base_url = os.environ.get("RM_HENDRIX_URL", self.DEFAULT_URL)
-        self._client = anthropic.Anthropic(base_url=self.base_url, api_key=api_key)
+        self.base_url, _ = _endpoint(os.environ.get("RM_HENDRIX_URL", self.DEFAULT_URL), require_https=True)
+        self._client = anthropic.Anthropic(base_url=self.base_url, api_key=api_key, auth_token="",
+                                           http_client=_http_client(), max_retries=0, timeout=60.0)
+        # Empty token prevents SDK environment inference; None omits Bearer entirely.
+        self._client.auth_token = None
         self.messages = self
 
     @staticmethod
@@ -308,8 +511,7 @@ def _batch_stat(rmapi_bin: str, paths: list[str]) -> list[dict | None]:
             results.append(None)
             pos = brace + 1
     if len(results) < len(paths):
-        log.warning("rmapi batch stat returned %d/%d results: %s",
-                    len(results), len(paths), result.stderr.strip()[-300:])
+        log.warning("rmapi batch stat returned %d/%d results", len(results), len(paths))
     return results + [None] * (len(paths) - len(results))
 
 
@@ -498,6 +700,160 @@ def _render_rm_to_svg(rm_path: Path) -> str:
     return svg
 
 
+def parse_page_ranges(value: str) -> tuple[tuple[int, int], ...]:
+    """Parse closed 1-based ranges without expanding potentially huge intervals."""
+    ranges = []
+    for part in value.split(","):
+        match = re.fullmatch(r"\s*([0-9]+)(?:-([0-9]+))?\s*", part)
+        if not match:
+            raise ValueError("--pages requires 1-based numbers or closed ranges, e.g. 1,3-5")
+        start = int(match[1])
+        end = int(match[2] or match[1])
+        if start < 1 or end < start:
+            raise ValueError("--pages requires positive, non-reversed ranges")
+        ranges.append((start, end))
+    return tuple(ranges)
+
+
+@dataclass(frozen=True)
+class Selection:
+    include_tags: tuple[str, ...] = ()
+    exclude_tags: tuple[str, ...] = ()
+    pages: tuple[tuple[int, int], ...] = ()
+
+    def matches(self, number: int, tags: set[str]) -> bool:
+        normalize = lambda values: {v.strip().casefold() for v in values}
+        tags = normalize(tags)
+        include = normalize(self.include_tags)
+        exclude = normalize(self.exclude_tags)
+        return (not include or bool(include & tags)) and not (exclude & tags) and (
+            not self.pages or any(start <= number <= end for start, end in self.pages))
+
+
+def _native_selection_metadata(content: dict) -> tuple[list[str], list[set[str]]]:
+    """Resolve native order and tag associations; never infer ordering from files."""
+    if content.get("fileType", "notebook") not in ("notebook", ""):
+        raise ValueError("Unsupported selection: PDF/EPUB archive mapping is not supported")
+    deleted = set()
+    if "cPages" in content:
+        entries = content["cPages"]["pages"]
+        all_ids = [page["id"] for page in entries]
+        if any(not isinstance(pid, str) or not pid for pid in all_ids) or len(set(all_ids)) != len(all_ids):
+            raise ValueError("Unsupported selection: duplicate/malformed cPages page IDs")
+        live = []
+        for page in entries:
+            if page.get("deleted", {}).get("value") is True:
+                deleted.add(page["id"])
+            elif page.get("deleted", {}).get("value", False) is not False:
+                raise ValueError("Unsupported selection: ambiguous deleted page metadata")
+            else:
+                live.append(page)
+        ranks = [p.get("idx", {}).get("value") for p in live]
+        if any(not isinstance(rank, str) or not rank for rank in ranks) or len(set(ranks)) != len(ranks):
+            raise ValueError("Unsupported selection: missing/duplicate cPages ordering indices")
+        ids = [p["id"] for p in sorted(live, key=lambda p: p["idx"]["value"])]
+    else:
+        ids = content.get("pages")
+    if not isinstance(ids, list) or any(not isinstance(pid, str) or not pid for pid in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Unsupported selection: missing/duplicate native page IDs")
+
+    def tag_names(values):
+        if not isinstance(values, list) or any(not isinstance(t, dict) or not isinstance(t.get("name"), str) for t in values):
+            raise ValueError("Unsupported selection: malformed native tags")
+        return {t["name"] for t in values}
+
+    notebook_tags = tag_names(content.get("tags", []))
+    tags = {pid: set(notebook_tags) for pid in ids}
+    page_tags = content.get("pageTags", [])
+    tag_names(page_tags)  # Validate even when no include filters were supplied.
+    for tag in page_tags:
+        pid = tag.get("pageId")
+        if pid in deleted:
+            continue
+        if pid not in tags:
+            raise ValueError("Unsupported selection: unknown/missing pageId in native pageTags")
+        tags[pid].add(tag["name"])
+    return ids, [tags[pid] for pid in ids]
+
+
+def _prepare_selected_pages(rmapi_bin: str, notebook_path: str, output: Path,
+                            selection: Selection) -> tuple[list[Path | None], list[str], list[str]]:
+    """Download locally, then expose only selected native strokes or PDF subsets."""
+    result = subprocess.run([rmapi_bin, "get", notebook_path], capture_output=True, text=True, cwd=str(output))
+    if result.returncode:
+        raise ValueError("Selection download failed")
+    archives = list(output.glob("*.zip")) + list(output.glob("*.rmdoc"))
+    pdfs = list(output.glob("*.pdf"))
+    pdf_metadata = None
+    if len(archives) == 1 and not pdfs:
+        with zipfile.ZipFile(archives[0]) as archive:
+            names = archive.namelist()
+            manifests = [name for name in names if name.endswith(".content")]
+            if len(manifests) != 1 or len(set(names)) != len(names):
+                raise ValueError("Unsupported selection: ambiguous archive metadata")
+            content = json.loads(archive.read(manifests[0]))
+            if content.get("fileType") == "pdf":
+                # ponytail: PDF archives with annotation/redirection metadata need a
+                # verified compositor before we can safely honor native page tags.
+                if selection.include_tags or selection.exclude_tags or any(name.endswith(".rm") for name in names) or "cPages" in content:
+                    raise ValueError("Unsupported selection: annotated/reordered/tag-filtered PDF archive")
+                pdf_metadata = content
+                originals = [name for name in names if name.lower().endswith(".pdf")]
+                if len(originals) != 1:
+                    raise ValueError("Unsupported selection: ambiguous PDF archive")
+                pdf = output / "original.pdf"
+                pdf.write_bytes(archive.read(originals[0]))
+                pdfs = [pdf]
+            else:
+                ids, tags = _native_selection_metadata(content)
+                paths = []
+                output_tags = set()
+                for i, pid in enumerate(ids):
+                    if not selection.matches(i + 1, tags[i]):
+                        paths.append(None)
+                        continue
+                    members = [name for name in names if Path(name).name == pid + ".rm"]
+                    if len(members) != 1:
+                        raise ValueError("Unsupported selection: missing/ambiguous native stroke page")
+                    page = output / f"selected-{i+1}.rm"
+                    page.write_bytes(archive.read(members[0]))
+                    paths.append(page)
+                    output_tags.update(tags[i])
+                return paths, ids, sorted(output_tags)
+    elif archives or len(pdfs) != 1:
+        raise ValueError("Unsupported selection: expected one native archive or ordinary PDF")
+    if selection.include_tags or selection.exclude_tags:
+        raise ValueError("Unsupported selection: native tags unavailable for ordinary PDF")
+    import fitz
+    with fitz.open(pdfs[0]) as document:
+        if pdf_metadata is not None:
+            count = len(document)
+            pages = pdf_metadata.get("pages", [])
+            mapping = pdf_metadata.get("redirectionPageMap", [])
+            if (pdf_metadata.get("pageCount", count) != count
+                    or pdf_metadata.get("originalPageCount", count) != count
+                    or (pages and (not isinstance(pages, list) or len(pages) != count
+                                  or any(not isinstance(pid, str) for pid in pages)
+                                  or len(set(pages)) != count))
+                    or ((pages or mapping) and (mapping != list(range(count))
+                                               or any(type(index) is not int for index in mapping)))):
+                raise ValueError("Unsupported selection: PDF archive needs explicit identity page mapping")
+        paths = []
+        # Page number is the stable identity available for an ordinary PDF. Hashes
+        # still invalidate cache when content at that number changes.
+        ids = [f"pdf:{i+1}" for i in range(len(document))]
+        for i in range(len(document)):
+            if not selection.matches(i + 1, set()):
+                paths.append(None)
+                continue
+            path = output / f"selected-{i+1}.pdf"
+            with fitz.open() as subset:
+                subset.insert_pdf(document, from_page=i, to_page=i)
+                subset.save(path, garbage=4, deflate=True, no_new_id=True)
+            paths.append(path)
+    return paths, ids, []
+
+
 def _extract_content_tags(zip_path: Path, notebook_path: str) -> None:
     """Extract pageTags from a .content file inside a zip/rmdoc and cache them."""
     try:
@@ -636,7 +992,7 @@ def export_notebook_pdf(rmapi_bin: str, notebook_path: str, name: str, output_di
         capture_output=True, text=True,
     )
     if result.returncode != 0:
-        log.error("Failed to export %s: %s", notebook_path, result.stderr)
+        log.error("rmapi export failed (exit %d)", result.returncode)
         return None
 
     pdf_path = output_dir / f"{name}.pdf"
@@ -886,6 +1242,12 @@ DIAGRAM_TYPES: dict[str, str] = {
 }
 
 
+def _renumber_diagrams(markdown: str, page_number: int) -> str:
+    """Change only parsed marker page fields, never literal transcribed page= text."""
+    return DIAGRAM_RE.sub(lambda match: match[0].replace(
+        f"page={match[1]},", f"page={page_number},", 1), markdown)
+
+
 def _classify_diagram(client, crop_image: bytes, model: str) -> str:
     """Classify a diagram image into a category. Returns category string."""
     image_data = base64.standard_b64encode(crop_image).decode("utf-8")
@@ -1053,7 +1415,7 @@ def _convert_diagram_to_vector(client, crop_image: bytes, model: str) -> tuple[s
             valid, error = _validate_mermaid(content)
             if valid:
                 return "mermaid", content
-            log.warning("Mermaid validation failed (attempt %d): %s", attempt + 1, error)
+            log.warning("Mermaid validation failed (attempt %d)", attempt + 1)
             if attempt < 2:
                 # Add error feedback for retry
                 messages.append({"role": "assistant", "content": response})
@@ -1099,11 +1461,12 @@ def _write_excalidraw_file(elements_json: str, file_path: Path, description: str
 
 def extract_diagram_crops(
     markdown: str,
-    page_paths: list[Path],
+    page_paths: Sequence[Path | None],
     vault_path: str,
     notebook_name: str,
     client=None,
     model: str = "",
+    notebook_id: str = "",
 ) -> tuple[str, list[str]]:
     """Find Diagram markers in markdown, convert to Mermaid/Excalidraw, return updated markdown and saved filenames."""
     from PIL import Image
@@ -1126,6 +1489,7 @@ def extract_diagram_crops(
             return match.group(0)  # leave as-is if page out of range or not rendered
 
         page_path = page_paths[page_num - 1]
+        assert page_path is not None
         try:
             # Load the page as a PIL Image
             if page_path.suffix.lower() == ".svg":
@@ -1159,7 +1523,10 @@ def extract_diagram_crops(
             cropped.save(buf, "PNG")
             crop_bytes = buf.getvalue()
 
-            crop_name = f"{safe_name} - diagram {crop_counter}.png"
+            # ID isolates notebooks; content hash keeps older note assets intact.
+            asset_name = (f"rm-{notebook_id.encode().hex()}-{hashlib.sha256(crop_bytes).hexdigest()}"
+                          if notebook_id else safe_name)
+            crop_name = f"{asset_name} - diagram {crop_counter}.png"
             crop_path = attachments / crop_name
             crop_path.write_bytes(crop_bytes)
             saved_crops.append(crop_name)
@@ -1176,7 +1543,9 @@ def extract_diagram_crops(
                         log.info("Converted diagram %d to Mermaid", crop_counter)
                         return f"> *{description}*\n\n```mermaid\n{content}\n```"
                     elif fmt == "excalidraw" and content.strip():
-                        excalidraw_name = f"{safe_name} - diagram {crop_counter}.excalidraw.md"
+                        vector_name = (f"{asset_name}-{hashlib.sha256((description + content).encode()).hexdigest()}"
+                                       if notebook_id else safe_name)
+                        excalidraw_name = f"{vector_name} - diagram {crop_counter}.excalidraw.md"
                         excalidraw_path = attachments / excalidraw_name
                         _write_excalidraw_file(content, excalidraw_path, description)
                         saved_crops.append(excalidraw_name)
@@ -1184,12 +1553,12 @@ def extract_diagram_crops(
                         return f"> *{description}*\n\n![[{excalidraw_name}]]"
                     # fallback_png: fall through to image embed
                 except Exception:
-                    log.warning("Failed to convert diagram %d to vector, using image", crop_counter, exc_info=True)
+                    log.warning("Failed to convert diagram %d to vector, using image", crop_counter)
 
             # Fallback: embed cropped image
             return f"> *{description}*\n\n![[{crop_name}]]"
         except Exception:
-            log.warning("Failed to crop diagram from page %d", page_num, exc_info=True)
+            log.warning("Failed to crop diagram from page %d", page_num)
             return match.group(0)
 
     updated_markdown = DIAGRAM_RE.sub(replace_diagram, markdown)
@@ -1201,12 +1570,11 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9 _-]", "_", name)
 
 
-def save_source_pages(vault_path: str, notebook: dict, page_paths: list[Path], changed_indices: set[int] | None = None) -> list[str]:
+def save_source_pages(vault_path: str, notebook: dict, page_paths: Sequence[Path | None], changed_indices: set[int] | None = None) -> list[str]:
     """Save source page images to the vault Attachments folder. Returns list of filenames.
 
-    When *changed_indices* is provided, only pages whose index is in the set
-    are actually written to disk.  Filenames for unchanged pages are still
-    returned so the markdown note can embed all pages.
+    When *changed_indices* is provided, unchanged assets are reused if present;
+    missing assets are supplied too, so upgrades never emit dangling embeds.
     """
     attachments = Path(vault_path) / "Attachments" / "reMarkable"
     attachments.mkdir(parents=True, exist_ok=True)
@@ -1214,6 +1582,13 @@ def save_source_pages(vault_path: str, notebook: dict, page_paths: list[Path], c
     safe_name = sanitize_filename(notebook["name"])
     saved = []
     for i, page_path in enumerate(page_paths):
+        if page_path is None and notebook.get("selected_pages"):
+            continue
+        # Names do not depend on display names, which can collide or change.
+        if notebook.get("id"):
+            if page_path is None:
+                raise ValueError("Source page required to supply namespaced assets")
+            safe_name = f"rm-{notebook['id'].encode().hex()}-{_hash_file(page_path)}"
         # Determine the destination filename regardless of whether we write
         suffix = page_path.suffix.lower() if page_path else ".svg"
         if suffix == ".pdf":
@@ -1222,7 +1597,7 @@ def save_source_pages(vault_path: str, notebook: dict, page_paths: list[Path], c
             dest_name = f"{safe_name} - page {i+1}.png"
 
         # Only write to disk if this page changed (or no filter given)
-        if changed_indices is None or i in changed_indices:
+        if changed_indices is None or i in changed_indices or not (attachments / dest_name).exists():
             if page_path is None:
                 saved.append(dest_name)
                 continue
@@ -1262,6 +1637,8 @@ def _move_obsidian_note(vault_path: str, old_rm_path: str, old_name: str, notebo
         log.warning("Cannot move %s — old file not found", old_file)
         return
 
+    if new_file.exists():
+        raise ValueError(f"Conflict: move destination already exists: {new_file}")
     new_dir.mkdir(parents=True, exist_ok=True)
     old_file.rename(new_file)
     log.info("Moved %s → %s", old_file.relative_to(vault), new_file.relative_to(vault))
@@ -1308,7 +1685,17 @@ def _move_obsidian_note_legacy(vault_path: str, notebook: dict) -> None:
         log.warning("Multiple notes named %s found — skipping legacy move", safe_name)
 
 
-def write_obsidian_note(vault_path: str, notebook: dict, markdown: str, source_files: list[str] | None = None, tasks: list[dict] | None = None) -> Path:
+def _note_path(vault_path: str, notebook: dict) -> Path:
+    parent = str(Path(notebook.get("path", "")).parent).lstrip("/")
+    return Path(vault_path) / "Remarkable Notes" / parent / f"{sanitize_filename(notebook['name'])}.md"
+
+
+def _check_note_output(path: Path, expected_hash: str | None) -> None:
+    if path.exists() and (not expected_hash or _hash_file(path) != expected_hash):
+        raise ValueError(f"Conflict: edited or legacy note preserved: {path}; move it outside Remarkable Notes and remove its state entry before regenerating")
+
+
+def write_obsidian_note(vault_path: str, notebook: dict, markdown: str, source_files: list[str] | None = None, tasks: list[dict] | None = None, expected_hash: str | None = None) -> Path:
     """Write a markdown note with YAML frontmatter to the Obsidian vault inbox."""
     # Preserve reMarkable folder structure under Remarkable Notes/
     rm_path = notebook.get("path", "")
@@ -1339,6 +1726,8 @@ def write_obsidian_note(vault_path: str, notebook: dict, markdown: str, source_f
     page_count = notebook.get("page_count")
     if page_count is not None:
         lines.append(f"page_count: {page_count}")
+    if notebook.get("selected_pages"):
+        lines.append(f"selected_pages: {json.dumps(notebook['selected_pages'])}")
 
     # Merge hardcoded tags with reMarkable tags
     tags = ["handwritten", "inbox"]
@@ -1366,6 +1755,7 @@ def write_obsidian_note(vault_path: str, notebook: dict, markdown: str, source_f
             body += f"![[{fname}]]\n\n"
 
     note_path = inbox / filename
+    _check_note_output(note_path, expected_hash)
     note_path.write_text(frontmatter + body)
     return note_path
 
@@ -1432,11 +1822,9 @@ Return ONLY valid JSON, no explanation. If no tasks found, return [].
 
 Example: [{"text": "Send report to team", "assignee": "Alice", "due": "2026-03-15"}]"""
 
-TASK_MODEL = "claude-haiku-4-5-20241022"
-
-
-def extract_tasks(client, markdown: str, model: str = TASK_MODEL) -> list[dict]:
-    """Extract action items from markdown text using a lightweight model. Returns list of task dicts."""
+def extract_tasks(client, markdown: str, model: str | None = None) -> list[dict]:
+    """Extract action items using the selected provider and task model."""
+    model = model if model is not None else _model_value("RM_TASK_MODEL", os.environ.get("RM_MODEL"))
     message = client.messages.create(
         model=model,
         max_tokens=2048,
@@ -1488,8 +1876,9 @@ Tags should be short (1-2 words), use hyphens for multi-word tags.
 Example: ["meeting-notes", "strategy", "quarterly-planning", "finance"]"""
 
 
-def infer_tags(client, markdown: str, model: str = TASK_MODEL) -> list[str]:
-    """Infer semantic tags from markdown content using a lightweight model."""
+def infer_tags(client, markdown: str, model: str | None = None) -> list[str]:
+    """Infer semantic tags using the selected provider and tag model."""
+    model = model if model is not None else _model_value("RM_TAG_MODEL", os.environ.get("RM_MODEL"))
     message = client.messages.create(
         model=model,
         max_tokens=256,
@@ -1523,26 +1912,62 @@ def sync_notebooks(
     infer_tags_enabled: bool = False,
     blank_detect: bool = True,
     custom_prompts: list[tuple[str, str]] | None = None,
+    selection: Selection | None = None,
+    task_model: str | None = None,
+    tag_model: str | None = None,
+    diagram_model: str | None = None,
 ) -> SyncSummary:
     """Process each notebook: skip unchanged, export, transcribe changed pages, write."""
+    task_model = task_model if task_model is not None else model
+    tag_model = tag_model if tag_model is not None else model
+    diagram_model = diagram_model if diagram_model is not None else model
     summary = SyncSummary()
     for nb in notebooks:
+        nb = dict(nb)
         nb_state = state.get(nb["id"], {})
 
         # Legacy state format migration: old format was {id: version}
         if not isinstance(nb_state, dict):
             nb_state = {}
 
+        selected_mode = selection is not None or "selection" in nb_state
+
+        # Preview exits before persistent mutations or model calls, including
+        # rename, legacy migration and unchanged-state refresh paths.
+        if dry_run:
+            detail = ("selection unresolved: requires archive inspection; no downloads, model calls or writes"
+                      if selected_mode else "would check/sync notebook (no writes or model calls)")
+            log.info("[DRY RUN] %s (%s): %s", nb["name"], nb["path"], detail)
+            summary.results.append(SyncResult(nb["name"], nb["path"], "dry_run", detail))
+            continue
+
+        # Check old note and occupied destinations before moves or asset writes.
+        # Legacy outputs are never adopted as a trusted baseline.
+        target = _note_path(vault_path, nb)
+        old_note = _note_path(vault_path, {**nb, "path": nb_state.get("path", nb["path"]),
+                                         "name": nb_state.get("name", nb["name"])})
+        try:
+            _check_note_output(old_note, nb_state.get("output_hash"))
+            if target != old_note:
+                _check_note_output(target, None)
+            if not nb_state.get("path"):
+                for legacy_note in (Path(vault_path) / "Remarkable Notes").rglob(f"{sanitize_filename(nb['name'])}.md"):
+                    ids = re.findall(r'^remarkable_id: *"?([^"\n]+)"? *$', legacy_note.read_text(), re.MULTILINE)
+                    if not ids or nb["id"] in ids:
+                        _check_note_output(legacy_note, None)
+        except ValueError as exc:
+            detail = "Conflict: managed note changed or destination occupied; preserved output"
+            log.error("%s", detail)
+            summary.results.append(SyncResult(nb["name"], nb["path"], "errored", detail))
+            continue
+
         # Detect path or name changes (notebook moved/renamed in reMarkable)
         old_path = nb_state.get("path")
         old_name = nb_state.get("name")
-        if old_path and (old_path != nb["path"] or old_name != nb["name"]):
+        if not selected_mode and old_path and (old_path != nb["path"] or old_name != nb["name"]):
             _move_obsidian_note(vault_path, old_path, old_name or Path(old_path).name, nb)
-        elif not old_path and nb_state:
-            # Legacy state without stored path - search for existing note by name
-            _move_obsidian_note_legacy(vault_path, nb)
 
-        if nb_state.get("version") == nb["version"] and nb["version"] != 0:
+        if not selected_mode and nb_state.get("version") == nb["version"] and nb["version"] != 0:
             # Update stored path/name even when skipping content sync.
             # Skip the fast-path when version is 0 - the reMarkable API
             # sometimes never increments from 0, so we fall through to
@@ -1556,7 +1981,7 @@ def sync_notebooks(
         # Version is often stuck at 0, so also skip when the modified time is
         # unchanged since a successful sync. Saves an export per notebook,
         # which otherwise trips reMarkable cloud rate limits (HTTP 429).
-        if (nb.get("modified") and nb_state.get("modified") == nb["modified"]
+        if (not selected_mode and nb.get("modified") and nb_state.get("modified") == nb["modified"]
                 and ("pages" in nb_state or "pdf_hash" in nb_state)):
             state[nb["id"]] = {**nb_state, "path": nb["path"], "name": nb["name"]}
             save_state(state_file, state)
@@ -1575,10 +2000,27 @@ def sync_notebooks(
         tmp_dir = Path(tempfile.mkdtemp())
         try:
             # Extract raw .rm pages (returns None for PDF notebooks)
-            rm_pages = _extract_rm_pages(rmapi_bin, nb["path"], tmp_dir)
+            selection_state = None
+            page_ids = []
+            if selected_mode:
+                rm_pages, page_ids, native_tags = _prepare_selected_pages(
+                    rmapi_bin, nb["path"], tmp_dir, selection or Selection())
+                nb["tags"] = native_tags  # Never use stat/inferred/frontmatter tags as evidence.
+                selected_indices = [i for i, path in enumerate(rm_pages) if path is not None]
+                if not selected_indices:
+                    summary.results.append(SyncResult(nb["name"], nb["path"], "skipped", "no pages match selection; existing output retained"))
+                    continue
+                selection_state = {"ids": [page_ids[i] for i in selected_indices],
+                                   "numbers": selected_indices, "tags": native_tags,
+                                   "total": len(rm_pages)}
+                if old_path and (old_path != nb["path"] or old_name != nb["name"]):
+                    _move_obsidian_note(vault_path, old_path, old_name or Path(old_path).name, nb)
+            else:
+                rm_pages = _extract_rm_pages(rmapi_bin, nb["path"], tmp_dir)
+                selected_indices = list(range(len(rm_pages or [])))
 
             # Merge page tags from .content file (rmapi stat doesn't return these)
-            content_tags = _content_tags.pop(nb["path"], [])
+            content_tags = _content_tags.pop(nb["path"], []) if not selected_mode else []
             if content_tags:
                 existing = nb.get("tags", [])
                 nb["tags"] = list({*existing, *content_tags})
@@ -1600,33 +2042,30 @@ def sync_notebooks(
                     save_state(state_file, state)
                     summary.results.append(SyncResult(nb["name"], nb["path"], "skipped", "PDF content unchanged"))
                     continue
-                if dry_run:
-                    log.info("[DRY RUN] Would transcribe %s (PDF, %d bytes)", nb["name"], pdfs[0].stat().st_size)
-                    summary.results.append(SyncResult(nb["name"], nb["path"], "dry_run", "PDF"))
-                    continue
+
                 # A1: Build context for PDF
                 pdf_context = f"Notebook: {nb['name']}\nPath: {nb.get('path', '')}"
                 markdown = transcribe_pdf(client, pdfs[0], model, context=pdf_context, system_prompt=nb_prompt)
-                markdown, _ = extract_diagram_crops(markdown, source_pdfs, vault_path, nb["name"], client=client, model=model)
+                markdown, _ = extract_diagram_crops(markdown, source_pdfs, vault_path, nb["name"], client=client, model=diagram_model, notebook_id=nb["id"])
                 if note_index:
                     markdown = autolink_markdown(markdown, note_index)
                 # B2: Extract tasks if enabled
                 tasks = None
                 if extract_tasks_enabled:
-                    tasks = extract_tasks(client, markdown)
+                    tasks = extract_tasks(client, markdown, task_model)
                     if tasks:
                         markdown = _inject_tasks(markdown, tasks)
                 # B3: Infer tags if enabled
                 if infer_tags_enabled:
-                    inferred = infer_tags(client, markdown)
+                    inferred = infer_tags(client, markdown, tag_model)
                     if inferred:
                         existing_tags = nb.get("tags", [])
                         nb["tags"] = list({*existing_tags, *inferred})
                 source_files = save_source_pages(vault_path, nb, source_pdfs)
                 nb["page_count"] = len(source_pdfs)
-                note_path = write_obsidian_note(vault_path, nb, markdown, source_files, tasks=tasks)
+                note_path = write_obsidian_note(vault_path, nb, markdown, source_files, tasks=tasks, expected_hash=nb_state.get("output_hash"))
                 log.info("Wrote %s (%d chars)", note_path, len(markdown))
-                state[nb["id"]] = {"version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pdf_hash": pdf_hash}
+                state[nb["id"]] = {"version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pdf_hash": pdf_hash, "output_hash": _hash_file(note_path)}
                 save_state(state_file, state)
                 summary.results.append(SyncResult(nb["name"], nb["path"], "synced", f"{len(pdfs)} PDF pages"))
                 continue
@@ -1636,14 +2075,21 @@ def sync_notebooks(
 
             # Per-page change detection
             cached_pages = nb_state.get("pages", {})
+            if selected_mode:
+                # Old context-bearing cache can contain information from excluded pages.
+                # Only our context-free page records can cross a selection boundary.
+                by_id = {page.get("id"): page for page in cached_pages.values() if page.get("context_free")}
+                cached_pages = {str(i): by_id.get(page_ids[i], {}) for i in selected_indices}
             page_hashes = {}
             changed_indices = []
 
-            for i, rm_file in enumerate(rm_pages):
+            for i in selected_indices:
+                rm_file = rm_pages[i]
+                assert rm_file is not None
                 h = _hash_file(rm_file)
                 page_hashes[str(i)] = h
                 cached = cached_pages.get(str(i), {})
-                if cached.get("hash") != h:
+                if cached.get("hash") != h or "markdown" not in cached:
                     changed_indices.append(i)
 
             # Detect removed pages
@@ -1651,23 +2097,22 @@ def sync_notebooks(
             old_count = len(cached_pages)
             removed = current_count < old_count
 
-            if not changed_indices and not removed:
+            if not changed_indices and not removed and (not selected_mode or nb_state.get("selection") == selection_state):
                 log.info("Skipping %s (no page content changed)", nb["name"])
-                state[nb["id"]] = {"version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pages": cached_pages}
+                state[nb["id"]] = {**nb_state, "version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pages": cached_pages}
                 save_state(state_file, state)
                 summary.results.append(SyncResult(nb["name"], nb["path"], "skipped", "no page content changed"))
                 continue
-
-            if dry_run:
-                log.info("[DRY RUN] Would transcribe %d/%d changed pages in %s",
-                         len(changed_indices), len(rm_pages), nb["name"])
-                summary.results.append(SyncResult(nb["name"], nb["path"], "dry_run", f"{len(changed_indices)}/{len(rm_pages)} pages changed"))
-                continue
-
-            # Render only changed pages to SVG (skip unchanged to save CPU)
-            svg_paths = [None] * len(rm_pages)
-            for i in changed_indices:
-                svg_content = _render_rm_to_svg(rm_pages[i])
+            # Supply every source on upgrade/rename and for cached diagrams.
+            # Only changed pages are transcribed by the model.
+            svg_paths: list[Path | None] = [None] * len(rm_pages)
+            for i in selected_indices:
+                rm_file = rm_pages[i]
+                assert rm_file is not None
+                if selected_mode and rm_file.suffix == ".pdf":
+                    svg_paths[i] = rm_file
+                    continue
+                svg_content = _render_rm_to_svg(rm_file)
                 svg_path = tmp_dir / f"page_{i+1}.svg"
                 svg_path.write_text(svg_content)
                 svg_paths[i] = svg_path
@@ -1675,31 +2120,38 @@ def sync_notebooks(
             # Transcribe only changed pages, reuse cached markdown for others
             page_markdowns = {}
             prev_markdown = ""
-            for i in range(len(rm_pages)):
+            for i in selected_indices:
+                page_path = svg_paths[i]
+                assert page_path is not None
                 if i in changed_indices:
                     # D1: Skip blank pages
-                    if blank_detect and is_blank_page(svg_paths[i]):
+                    if blank_detect and page_path.suffix == ".svg" and is_blank_page(page_path):
                         log.info("Skipping page %d/%d (blank)", i + 1, len(rm_pages))
                         page_markdowns[str(i)] = ""
                         continue
                     log.info("Transcribing page %d/%d (changed)", i + 1, len(rm_pages))
                     # A1: Build context for this page
-                    ctx = _build_page_context(nb, i, len(rm_pages), prev_markdown=prev_markdown)
-                    md = transcribe_page(client, svg_paths[i], model, context=ctx, system_prompt=nb_prompt)
-                    # Fix diagram page references to use page=1 since we send one at a time
-                    md = md.replace("page=1", f"page={i+1}")
+                    ctx = _build_page_context(nb, i, len(rm_pages), prev_markdown="" if selected_mode else prev_markdown)
+                    if selected_mode and page_path.suffix == ".pdf":
+                        md = transcribe_pdf(client, page_path, model, context=ctx,
+                                            system_prompt=nb_prompt or SINGLE_PAGE_PROMPT)
+                    else:
+                        md = transcribe_page(client, page_path, model, context=ctx, system_prompt=nb_prompt)
+                    # Each selected input is one page, regardless of its original number.
+                    md = _renumber_diagrams(md, i + 1) if selected_mode else md.replace("page=1", f"page={i+1}")
                     page_markdowns[str(i)] = md
                 else:
                     log.info("Reusing cached transcription for page %d/%d", i + 1, len(rm_pages))
-                    page_markdowns[str(i)] = cached_pages[str(i)]["markdown"]
+                    md = cached_pages[str(i)]["markdown"]
+                    page_markdowns[str(i)] = _renumber_diagrams(md, i + 1) if selected_mode else md
                 prev_markdown = page_markdowns[str(i)]
 
             # Assemble full markdown
-            all_parts = [page_markdowns[str(i)] for i in range(len(rm_pages))]
+            all_parts = [(f"## Page {i+1}\n\n" if selected_mode else "") + page_markdowns[str(i)] for i in selected_indices]
             markdown = "\n\n---\n\n".join(all_parts)
 
             # Extract and crop any diagram regions
-            markdown, _ = extract_diagram_crops(markdown, svg_paths, vault_path, nb["name"], client=client, model=model)
+            markdown, _ = extract_diagram_crops(markdown, svg_paths, vault_path, nb["name"], client=client, model=diagram_model, notebook_id=nb["id"])
 
             if note_index:
                 markdown = autolink_markdown(markdown, note_index)
@@ -1707,36 +2159,39 @@ def sync_notebooks(
             # B2: Extract tasks if enabled
             tasks = None
             if extract_tasks_enabled:
-                tasks = extract_tasks(client, markdown)
+                tasks = extract_tasks(client, markdown, task_model)
                 if tasks:
                     markdown = _inject_tasks(markdown, tasks)
 
             # B3: Infer tags if enabled
             if infer_tags_enabled:
-                inferred = infer_tags(client, markdown)
+                inferred = infer_tags(client, markdown, tag_model)
                 if inferred:
                     existing_tags = nb.get("tags", [])
                     nb["tags"] = list({*existing_tags, *inferred})
 
+            if selected_mode:
+                nb["selected_pages"] = [i + 1 for i in selected_indices]
             source_files = save_source_pages(vault_path, nb, svg_paths, changed_indices=set(changed_indices))
-            nb["page_count"] = len(rm_pages)
-            note_path = write_obsidian_note(vault_path, nb, markdown, source_files, tasks=tasks)
+            nb["page_count"] = len(selected_indices)
+            note_path = write_obsidian_note(vault_path, nb, markdown, source_files, tasks=tasks, expected_hash=nb_state.get("output_hash"))
             log.info("Wrote %s (%d chars, %d/%d pages transcribed)",
                      note_path, len(markdown), len(changed_indices), len(rm_pages))
             summary.results.append(SyncResult(nb["name"], nb["path"], "synced", f"{len(changed_indices)}/{len(rm_pages)} pages transcribed"))
 
             # Save per-page state
             new_pages = {}
-            for i in range(len(rm_pages)):
+            for i in selected_indices:
                 new_pages[str(i)] = {
                     "hash": page_hashes[str(i)],
                     "markdown": page_markdowns[str(i)],
+                    **({"id": page_ids[i], "context_free": True} if selected_mode else {}),
                 }
-            state[nb["id"]] = {"version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pages": new_pages}
+            state[nb["id"]] = {"version": nb["version"], "path": nb["path"], "name": nb["name"], "modified": nb.get("modified"), "pages": new_pages, "output_hash": _hash_file(note_path), **({"selection": selection_state} if selected_mode else {})}
             save_state(state_file, state)
         except Exception as exc:
-            log.error("Failed to process %s", nb["name"], exc_info=True)
-            summary.results.append(SyncResult(nb["name"], nb["path"], "errored", str(exc)))
+            log.error("Notebook processing failed; output/state not advanced")
+            summary.results.append(SyncResult(nb["name"], nb["path"], "errored", "Notebook processing failed"))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1844,7 +2299,7 @@ def retag_notebooks(notebooks: list[dict], vault_path: str, rmapi_bin: str) -> N
     log.info("Retag complete: %d notes updated", updated)
 
 
-def write_sync_log(vault_path: str, summary: SyncSummary) -> Path:
+def write_sync_log(vault_path: str, summary: SyncSummary) -> Path | None:
     """Write/update a rolling sync log in the vault (newest first, max 10 entries)."""
     log_dir = Path(vault_path) / "Remarkable Notes"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -1870,7 +2325,8 @@ def write_sync_log(vault_path: str, summary: SyncSummary) -> Path:
     if summary.errored:
         lines.append("### Errors")
         for r in summary.errored:
-            lines.append(f"- {r.name} - {r.detail}")
+            detail = "Conflict: output preserved" if r.detail.startswith("Conflict:") else "Notebook processing failed"
+            lines.append(f"- {r.name} - {detail}")
         lines.append("")
 
     new_entry = "\n".join(lines)
@@ -1879,6 +2335,9 @@ def write_sync_log(vault_path: str, summary: SyncSummary) -> Path:
     existing_entries: list[str] = []
     if log_file.exists():
         content = log_file.read_text()
+        if not content.startswith("## Sync - "):
+            log.error("Conflict: sync log destination is not a generated log; preserved %s", log_file)
+            return None
         # Split on ## Sync - headings
         parts = re.split(r"(?=^## Sync - )", content, flags=re.MULTILINE)
         for part in parts:
@@ -1984,7 +2443,7 @@ def autolink_markdown(text: str, note_index: dict[str, str]) -> str:
     return text
 
 
-def main():
+def _main():
     parser = argparse.ArgumentParser(description="Sync reMarkable notebooks to Obsidian")
     parser.add_argument("--dry-run", action="store_true", help="Preview without writing files")
     parser.add_argument("--list-only", metavar="FILE", help="List notebooks to JSON file and exit")
@@ -1994,9 +2453,23 @@ def main():
     parser.add_argument("--retag", action="store_true", help="Re-download notebooks to sync tags without re-transcribing")
     parser.add_argument("--no-autolink", action="store_true", help="Disable auto-linking of vault note names in transcriptions")
     parser.add_argument("--no-blank-detect", action="store_true", help="Disable blank page detection (skip API calls for empty pages)")
-    parser.add_argument("--extract-tasks", action="store_true", help="Extract action items from transcriptions using Haiku")
-    parser.add_argument("--infer-tags", action="store_true", help="Infer semantic tags from transcriptions using Haiku")
+    parser.add_argument("--extract-tasks", action="store_true", help="Extract action items using the configured task model")
+    parser.add_argument("--infer-tags", action="store_true", help="Infer semantic tags using the configured tag model")
+    parser.add_argument("--include-tag", action="append", default=[], help="Include ANY native tag (repeatable)")
+    parser.add_argument("--exclude-tag", action="append", default=[], help="Exclude native tag; wins over includes (repeatable)")
+    parser.add_argument("--pages", type=parse_page_ranges, help="1-based pages/closed ranges, e.g. 1,3-5")
     args = parser.parse_args()
+
+    selection = None
+    if args.include_tag or args.exclude_tag or args.pages is not None:
+        if any(not value.strip() for value in args.include_tag + args.exclude_tag):
+            parser.error("tag filters cannot be empty/whitespace")
+        selection = Selection(tuple(args.include_tag), tuple(args.exclude_tag), args.pages or ())
+        if args.merge_states or args.retag or args.list_only:
+            parser.error("selection cannot be combined with --merge-states, --retag or --list-only")
+
+    if args.dry_run and (args.merge_states or args.retag or args.list_only):
+        parser.error("--dry-run cannot be combined with --merge-states, --retag or --list-only")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -2009,6 +2482,11 @@ def main():
     if args.merge_states:
         merge_state_files(config["state_file"], args.merge_states)
         return
+
+    provider_config = None
+    if not (args.dry_run or args.list_only or args.retag):
+        provider_config = resolve_provider_config()
+        config.update(provider_config)
 
     state = load_state(config["state_file"])
 
@@ -2026,6 +2504,11 @@ def main():
         Path(args.list_only).write_text(json.dumps(notebooks, indent=2))
         log.info("Saved notebook list to %s", args.list_only)
         return
+
+    # Lists loaded from JSON obey the same folder restriction as live discovery.
+    watch = config["watch_path"].rstrip("/")
+    if watch:
+        notebooks = [nb for nb in notebooks if nb["path"] == watch or nb["path"].startswith(watch + "/")]
 
     # Filter ignored notebooks
     ignore_patterns = load_ignore_patterns()
@@ -2049,28 +2532,7 @@ def main():
         retag_notebooks(notebooks, config["obsidian_vault"], config["rmapi_bin"])
         return
 
-    client = None
-    if not args.dry_run:
-        if os.environ.get("RM_BACKEND", "").lower() == "claude-cli":
-            client = ClaudeCLIClient()
-            log.info("Using Claude Code CLI backend (%s)", client.claude_bin)
-        elif os.environ.get("RM_BACKEND", "").lower() == "hendrix":
-            client = HendrixClient()
-            log.info("Using Hendrix AI Gateway backend (%s)", client.base_url)
-        elif os.environ.get("CLAUDE_CODE_USE_VERTEX") == "1":
-            import anthropic
-            from anthropic import AnthropicVertex
-            project_id = os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID")
-            if not project_id:
-                log.error("ANTHROPIC_VERTEX_PROJECT_ID must be set for Vertex AI")
-                sys.exit(1)
-            client = AnthropicVertex(
-                project_id=project_id,
-                region=os.environ.get("CLOUD_ML_REGION", "europe-west1"),
-            )
-        else:
-            import anthropic
-            client = anthropic.Anthropic()
+    client = create_client(provider_config) if provider_config is not None else None
 
     # Build note index for auto-linking (unless disabled)
     note_index = None
@@ -2091,15 +2553,31 @@ def main():
         infer_tags_enabled=args.infer_tags,
         blank_detect=not args.no_blank_detect,
         custom_prompts=custom_prompts or None,
+        selection=selection,
+        task_model=config.get("task_model"),
+        tag_model=config.get("tag_model"),
+        diagram_model=config.get("diagram_model"),
     )
 
     # Write sync log (skip for dry-run or empty results)
     if not args.dry_run and summary.results:
         log_path = write_sync_log(config["obsidian_vault"], summary)
-        log.info("Wrote sync log: %s", log_path)
+        if log_path is not None:
+            log.info("Wrote sync log: %s", log_path)
 
     log.info("Sync complete: %d synced, %d skipped, %d errors",
              len(summary.synced), len(summary.skipped), len(summary.errored))
+
+
+def main():
+    try:
+        _main()
+    except ProviderError as exc:
+        log.error("%s", exc)
+        raise SystemExit(1) from None
+    except Exception:
+        log.error("Sync failed (operation failed; sensitive diagnostics omitted)")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
