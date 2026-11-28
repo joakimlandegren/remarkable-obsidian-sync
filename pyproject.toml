@@ -18,7 +18,7 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
-only-include = ["remarkable_to_obsidian.py"]
+only-include = ["remarkable_to_obsidian.py", "bound_tasks.py"]
 
 [build-system]
 requires = ["hatchling"]

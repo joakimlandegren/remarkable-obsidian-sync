@@ -1456,8 +1456,12 @@ def extract_tasks(client, markdown: str, model: str = TASK_MODEL) -> list[dict]:
     return []
 
 
-def _inject_tasks(markdown: str, tasks: list[dict]) -> str:
+def _inject_tasks(markdown: str, tasks: list[dict], *, bound_completions: dict[str, bool] | None = None) -> str:
     """Append an Extracted Tasks section with checkboxes to the markdown."""
+    if bound_completions is not None:
+        # Explicit offline seam only; ordinary sync never supplies native state.
+        from bound_tasks import complete_bound_tasks
+        return complete_bound_tasks(markdown, bound_completions)
     if not tasks:
         return markdown
     lines = ["\n\n## Extracted Tasks\n"]
