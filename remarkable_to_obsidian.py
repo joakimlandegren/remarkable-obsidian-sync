@@ -1691,6 +1691,8 @@ def _note_path(vault_path: str, notebook: dict) -> Path:
 
 
 def _check_note_output(path: Path, expected_hash: str | None) -> None:
+    if path.exists() and re.search(r'<!--\s*rm-task\s*:\s*native-', path.read_text(), re.I):
+        raise ValueError("Bound checkbox note preserved; use --checkbox-copy with an exported archive")
     if path.exists() and (not expected_hash or _hash_file(path) != expected_hash):
         raise ValueError(f"Conflict: edited or legacy note preserved: {path}; move it outside Remarkable Notes and remove its state entry before regenerating")
 
@@ -1747,7 +1749,8 @@ def write_obsidian_note(vault_path: str, notebook: dict, markdown: str, source_f
     lines.append("---")
     frontmatter = "\n".join(lines) + "\n"
 
-    body = "\n" + markdown + "\n"
+    from bound_tasks import normalize_generated_tasks
+    body = "\n" + normalize_generated_tasks(markdown) + "\n"
 
     if source_files:
         body += "\n---\n\n## Handwritten source\n\n"
@@ -2458,7 +2461,28 @@ def _main():
     parser.add_argument("--include-tag", action="append", default=[], help="Include ANY native tag (repeatable)")
     parser.add_argument("--exclude-tag", action="append", default=[], help="Exclude native tag; wins over includes (repeatable)")
     parser.add_argument("--pages", type=parse_page_ranges, help="1-based pages/closed ranges, e.g. 1,3-5")
+    parser.add_argument("--checkbox-copy", choices=("preview", "adopt", "apply"), help="Offline exact-notebook workflow; produces an import-as-copy archive, never updates original")
+    parser.add_argument("--archive", help="Original exported .rmdoc (read only)")
+    parser.add_argument("--note", help="Exclusively owned local Markdown copy")
+    parser.add_argument("--page-id", help="Exact native page UUID")
+    parser.add_argument("--binding", help="Durable explicit row/anchor adoption file")
+    parser.add_argument("--bind", action="append", default=[], metavar="ROW:ANCHOR")
+    parser.add_argument("--confirm", help="Exact fresh preview confirmation SHA256")
+    parser.add_argument("--exclusive-copy", action="store_true", help="Confirm no other editor/process owns these copied files")
+    parser.add_argument("--output", help="Distinct result directory, never an existing note/archive")
     args = parser.parse_args()
+    if args.checkbox_copy:
+        if any((args.dry_run,args.list_only,args.notebooks_json,args.slice,args.merge_states,args.retag,args.no_autolink,args.no_blank_detect,args.extract_tasks,args.infer_tags,args.include_tag,args.exclude_tag,args.pages)):
+            parser.error("checkbox copy cannot be combined with ordinary sync options")
+        from checkbox_copy import run
+        from native_checkbox_mapping import Refused
+        try:
+            print(json.dumps(run(args), indent=2))
+        except Refused as exc:
+            parser.error(str(exc))
+        return
+    if any((args.archive,args.note,args.page_id,args.binding,args.bind,args.confirm,args.exclusive_copy,args.output)):
+        parser.error("checkbox options require --checkbox-copy")
 
     selection = None
     if args.include_tag or args.exclude_tag or args.pages is not None:

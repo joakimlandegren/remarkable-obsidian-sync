@@ -22,6 +22,21 @@ def task_lines(markdown):
         offset+=len(line)
 
 
+def normalize_generated_tasks(markdown: str) -> str:
+    """Normalize only generated, active flat task prefixes; never existing notes."""
+    changes=[]
+    for offset,line,match in task_lines(markdown):
+        # The active scanner deliberately rejects unknown statuses. Probe a
+        # same-length canonical prefix to reuse its fence/frontmatter rules.
+        glyph=re.match(r'^ {0,3}[-*] \[✓\] ',line)
+        if glyph:
+            position=offset+line.index('✓')
+            probe=markdown[:position]+'x'+markdown[position+1:]
+            if any(o==offset and m for o,_,m in task_lines(probe)):changes.append(position)
+    for position in reversed(changes):markdown=markdown[:position]+'x'+markdown[position+1:]
+    return markdown
+
+
 def bound_statuses(markdown: str, markers) -> dict[str, tuple[int, bool]]:
     """Accept flat marked tasks with 0–3 leading spaces, never tabs or 4+ spaces.
 

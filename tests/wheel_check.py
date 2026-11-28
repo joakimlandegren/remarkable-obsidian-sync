@@ -7,7 +7,7 @@ import zipfile
 
 
 def check(wheel):
-    modules = ('remarkable_to_obsidian', 'bound_tasks', 'import_history',
+    modules = ('remarkable_to_obsidian', 'bound_tasks', 'checkbox_copy', 'import_history',
                'native_checkbox_binding', 'native_checkbox_mapping', 'native_task_import',
                'source_native_tick', 'task_application', 'task_publication', 'reviewed_native')
     with tempfile.TemporaryDirectory() as directory:
@@ -39,7 +39,7 @@ def check(wheel):
             pass
         else:
             raise AssertionError('incomplete native snapshot accepted')
-        print('10 installed runtime modules; bound completion, no untick, missing identity and incomplete snapshot refusals passed')
+        print('11 installed runtime modules; bound completion, no untick, missing identity and incomplete snapshot refusals passed')
 
 
 if __name__ == '__main__':

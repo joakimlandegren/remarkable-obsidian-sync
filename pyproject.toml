@@ -22,6 +22,7 @@ packages = ["."]
 only-include = [
     "remarkable_to_obsidian.py",
     "bound_tasks.py",
+    "checkbox_copy.py",
     "import_history.py",
     "native_checkbox_binding.py",
     "native_checkbox_mapping.py",

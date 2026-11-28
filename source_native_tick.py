@@ -17,18 +17,37 @@ from import_history import local,replace
 import reviewed_native as wire
 
 
-def capability(source,anchor):
+def reviewed_scene_info(block):
+    """Narrow known extension: zero origin, matching finite page extents and LWW flag.
+
+    Preserve raw bytes; never interpret arbitrary unknown SceneInfo as safe ink.
+    """
+    import math
+    if not isinstance(block,s.SceneInfo):return False
+    try:
+        tail=wire.tagged(block.extra_data)
+        if set(tail)!={6,7,8,9} or any(v[0]!=12 for v in tail.values()):return False
+        values={k:wire.tagged(tail[k][1]) for k in (6,8,9)}
+        if any(set(v)!={1,2} or v[1][0]!=15 or v[1][1][0]!=0 or v[2][0]!=12 for v in values.values()):return False
+        if values[6][2][1]!=bytes(32) or values[9][2][1]!=b'\x01':return False
+        extents=tail[7][1]
+        if len(extents)!=16 or values[8][2][1]!=extents:return False
+        return all(math.isfinite(v) and v>0 for v in struct.unpack('<dd',extents))
+    except (ValueError,KeyError,struct.error):return False
+
+
+def capability(source,anchor,*,allow_reviewed_metadata=False):
     report=detect(**source);candidate,=[c for c in report['candidates'] if c['anchor']==anchor]
     blocks=list(s.read_blocks(io.BytesIO(source['page'])))
-    if any(b.extra_data or getattr(b,'extra_value_data',b'') for b in blocks):raise Refused('opaque native metadata requires explicit format review')
+    if any((b.extra_data and not (allow_reviewed_metadata and reviewed_scene_info(b))) or getattr(b,'extra_value_data',b'') for b in blocks):raise Refused('opaque native metadata requires explicit format review')
     frames,authors,_,ids,lines=wire.inspect(source['page'])
     if any(line.get('timestamp',(0,1))!=(0,1) for line in lines):raise Refused('unsupported native timestamp convention')
     _,_,layer,_,_=project(source['page']);tree=SceneTree();s.build_tree(tree,blocks);last=list(tree[layer].children)[-1]
     return report,candidate,frames,authors,ids,layer,last
 
 
-def splice(source,anchor,actor_uuid,index):
-    report,candidate,frames,authors,ids,layer,last=capability(source,anchor)
+def splice(source,anchor,actor_uuid,index,*,allow_reviewed_metadata=False):
+    report,candidate,frames,authors,ids,layer,last=capability(source,anchor,allow_reviewed_metadata=allow_reviewed_metadata)
     actor=UUID(actor_uuid).bytes_le
     if index in {a for a,_ in authors} or actor in {u for _,u in authors} or any(a==index for a,c in ids) or not 0<index<256:raise Refused('native actor collision')
     if candidate['state']!='empty':raise Refused('target is not unambiguous empty checkbox')
