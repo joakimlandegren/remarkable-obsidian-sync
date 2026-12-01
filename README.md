@@ -12,6 +12,123 @@ Sync handwritten [reMarkable](https://remarkable.com/) notebooks to [Obsidian](h
 6. Embeds the original handwritten page images alongside the transcription
 7. Tracks state per-page so subsequent syncs only re-transcribe changed pages
 
+## Checkbox completion: explicit exported-copy workflow
+
+Ordinary/hourly sync remains one-way. Checking Markdown alone does NOT mutate the
+original tablet notebook. Use this opt-in route for one exact notebook/page:
+export its original native `.rmdoc`, explicitly bind legacy note rows to native
+anchors, and generate a complete distinct archive to import AS A COPY. This is
+not in-place sync, and no cloud uploader, credentials, model, provider consent,
+production state reset or schedule change is needed. Do not delete state or
+regenerate an edited legacy note. Existing wording, completion dates and prose
+are retained. Bound notes are refused by ordinary regeneration even when their
+stored output hash matches; edited unbound notes are checked before unchanged
+source fast paths as before.
+
+Prerequisites: Python 3.12+, project dependencies (`uv sync`), Cairo on Mac
+(`brew install cairo`), and an original native notebook export (not PDF). Work
+on local copies outside Obsidian/iCloud with all editors closed. The advisory
+lock only coordinates this CLI, NOT Obsidian, iCloud or another editor. Keep
+original note/archive backups. No command below reads or rewrites the live vault.
+
+From this checkout in macOS Terminal using its default zsh shell (prompts accept actual file paths):
+
+```bash
+read -r 'ARCHIVE?Path to exported original .rmdoc: '
+read -r 'NOTE?Path to existing edited Markdown note: '
+WORK=$(mktemp -d "$HOME/remarkable-checkbox.XXXXXX")
+chmod 700 "$WORK"
+cp "$ARCHIVE" "$WORK/original.rmdoc"
+cp "$NOTE" "$WORK/note.md"
+# List exact native page IDs without extracting or contacting cloud:
+uv run python -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print("\n".join(n for n in z.namelist() if n.endswith(".rm")))' "$WORK/original.rmdoc"
+read -r 'PAGE?Exact page UUID from a .rm filename above (without .rm): '
+uv run python remarkable_to_obsidian.py --checkbox-copy preview \
+  --archive "$WORK/original.rmdoc" --note "$WORK/note.md" --page-id "$PAGE"
+```
+
+Inspect the exported notebook visually. Preview shows native bounds/state/anchor
+and exact 1-based active Markdown rows. YOU select correspondence; the tool never
+matches wording or ordinal order. For each row to adopt, supply `--bind ROW:ANCHOR`
+(repeatable). The following prompts adopt one row; repeat the preview/adopt pair
+with additional bindings for more rows:
+
+```bash
+read -r 'ROW?Exact Markdown row number shown by preview: '
+read -r 'ANCHOR?Exact corresponding native anchor shown by preview: '
+uv run python remarkable_to_obsidian.py --checkbox-copy preview \
+  --archive "$WORK/original.rmdoc" --note "$WORK/note.md" --page-id "$PAGE" \
+  --binding "$WORK/binding.json" --bind "$ROW:$ANCHOR"
+read -r 'CONFIRM?Confirmation hash from this selection preview: '
+uv run python remarkable_to_obsidian.py --checkbox-copy adopt \
+  --archive "$WORK/original.rmdoc" --note "$WORK/note.md" --page-id "$PAGE" \
+  --binding "$WORK/binding.json" --bind "$ROW:$ANCHOR" \
+  --confirm "$CONFIRM" --exclusive-copy
+# Tick known rows in WORK/note.md as desired, then close the editor.
+uv run python remarkable_to_obsidian.py --checkbox-copy preview \
+  --archive "$WORK/original.rmdoc" --note "$WORK/note.md" --page-id "$PAGE" \
+  --binding "$WORK/binding.json"
+read -r 'CONFIRM?Fresh apply-preview confirmation hash: '
+uv run python remarkable_to_obsidian.py --checkbox-copy apply \
+  --archive "$WORK/original.rmdoc" --note "$WORK/note.md" --page-id "$PAGE" \
+  --binding "$WORK/binding.json" --output "$WORK/import-copy" \
+  --confirm "$CONFIRM" --exclusive-copy
+open "$WORK/import-copy"
+```
+
+Result: `notebook.rmdoc`, reconciled `note.md` and `receipt.json`. Import
+`notebook.rmdoc` through the reMarkable desktop application's Import action as a
+NEW notebook/copy, never replace/delete the original. Confirm a separate notebook
+exists and visually inspect ticks before relying on it. Actual Mac/client import
+and device rendering have NOT been verified; offline native bytes/geometry and
+archive closure have. If the client offers replacement rather than a distinct
+import, cancel. Keep the original as authority until this check succeeds. The
+receipt deliberately says `original_updated: false`, `import_acknowledged: false`;
+no source completion or successful device import is silently recorded. Review
+result `note.md` before manually merging it back; do not overwrite newer vault
+edits. The imported copy may receive new document identities and needs a new
+explicit binding; it is not an automatic continuation of the original.
+
+Known tasks complete monotonically both ways: a bound Markdown `[x]` adds a native
+stroke only to its selected empty box; a native tick produces canonical `[x]` in
+the result note. Neither side automatically unticks. Descriptions are not used to
+determine state/identity. Unknown Markdown statuses (including legacy `[✓]`) and
+ambiguous/missing native geometry refuse writeback. Only newly generated active
+Markdown task prefixes normalize `[✓]` to `[x]`; code, frontmatter, prose and custom
+statuses stay untouched. HTML comments/raw blocks and Obsidian `%%` comments
+are inactive: neither hidden prefixes nor hidden/nested marker text can authorize
+a native tick. Generated inline binding comments remain valid on active rows.
+Unsupported inline HTML or unfinished syntax conservatively refuses writeback
+without rewriting the note. For legacy `[✓]`, explicitly edit the intended status in
+the copied note to `[x]` before a fresh preview; no whole-note normalization runs.
+
+Retain `binding.json` and markers when editing/reordering descriptions. Strict
+same-page additions can be adopted with another explicit row/anchor selection
+and fresh preview hash, using the same binding file. Old geometry/history must
+remain unchanged (new native completion strokes are allowed); removal/redraw,
+unknown scene extensions, hidden/anchored/multilayer/color/eraser ink, ambiguous
+checkboxes or missing/duplicate markers refuse before output writes. Supported
+ordinary notebooks must pass the same verified flat-v6 graph/geometry checks;
+this is not a claim of arbitrary handwriting/native-format support. A narrow
+shape-checked zero-origin SceneInfo extension is preserved byte-for-byte; other
+opaque extensions remain refused. No private sample hash bypass exists.
+
+Repeating apply with identical inputs verifies byte-identical output without a
+new tick/actor. A changed input needs a fresh preview and a NEW output directory;
+existing changed outputs are never overwritten. An interrupted output with an
+intact matching receipt and intact existing members resumes missing files only;
+partial/conflicting bytes refuse. If adoption stopped after writing its durable
+binding but before marker insertion, preview/adopt again with that binding and
+NO `--bind`; confirm the new preview to recover without resetting history.
+
+In-place cloud writes remain refused outside the synthetic loopback transport.
+The current BlobStorage transport uses unconditional PUT; an immutable/create-only
+blob contract has not been demonstrated. Root generation checks and target
+readback alone cannot establish that contract, safe real endpoint/auth/redirect
+behavior or full fresh cloud-state preservation. No `put`/delete/overwrite fallback
+is used. This exported-copy route is the available real-device transfer path,
+not an in-place sync fix. Other notebooks and hourly scheduling remain untouched.
+
 ## Prerequisites
 
 - **Python 3.12+**
